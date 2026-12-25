@@ -3,6 +3,7 @@
 用法（项目根目录）：
     .env/bin/python scripts/probe_sources.py            # 结果写入 docs/data_source_probe.json
     .env/bin/python scripts/probe_sources.py --quick    # 跳过最慢的全市场财务接口
+    .env/bin/python scripts/probe_sources.py --only 热搜  # 只试名称里带“热搜”的接口，结果只显示，不写文件
 
 不读写平台数据库（使用临时库），不会影响正在运行的服务。每个接口单独限时，超时记为失败。
 """
@@ -15,7 +16,7 @@ import tempfile
 import time
 import warnings
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FTimeout
-from datetime import date, datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,6 +30,7 @@ import numpy as np  # noqa: E402
 from app.data import provider as P  # noqa: E402
 
 QUICK = "--quick" in sys.argv
+ONLY = sys.argv[sys.argv.index("--only") + 1] if "--only" in sys.argv[:-1] else ""
 TODAY = datetime.now(P.CN_TZ).date()
 pool = ThreadPoolExecutor(max_workers=1)
 
@@ -48,6 +50,8 @@ def latest_date(obj):
 
 
 def probe(name, source, fn, timeout=90, check=None):
+    if ONLY not in name:
+        return None
     t = time.time()
     rec = {"name": name, "source": source}
     try:
@@ -79,16 +83,38 @@ def keep(key, fn):
     return run
 
 
+def spot_with_list():
+    """逐页取全市场，顺便把股票名单存进临时库，下面的批量报价要用。"""
+    now = P.cache.now_cn()
+    df = P._spot_tx().unique("symbol")
+    P._save_universe(df.with_columns(P.pl.lit(str(P.get_calendar()[0].quote_date(now))).alias("quote_date")), "腾讯财经", now)
+    return df
+
+
+def sina_pair():
+    raw, hfq = P.GUARDS["sina"].call(P._sina_pair, "600519", _js=False)
+    return hfq if len(raw) == len(hfq) else []
+
+
+def baidu_hot():
+    """最近几天里第一份真实的热搜榜。没有数据的日期，百度会返回一份假榜单，P.baidu_hot 会识别出来。"""
+    now = P.cache.now_cn()
+    tries = [(now.date(), h) for h in range(now.hour, max(now.hour - 3, -1), -1)] + [(now.date() - timedelta(days=i), 23) for i in range(1, 4)]
+    return next((rows for d, h in tries if (rows := P.baidu_hot(d, h))), [])
+
+
 results += [
     probe("交易日历", "新浪财经", lambda: ak.calendar_trade_date_hist_sina()),
     probe("日线-不复权 600519", "新浪财经", keep("sina_raw", lambda: P._fetch_daily_from("新浪财经", "600519", "", S, E))),
     probe("日线-后复权 600519", "新浪财经", keep("sina_hfq", lambda: P._fetch_daily_from("新浪财经", "600519", "hfq", S, E))),
+    probe("日线-两种一起取 600519", "新浪财经", sina_pair),
     probe("日线-不复权 600519", "东方财富", keep("em_raw", lambda: P._fetch_daily_from("东方财富", "600519", "", S, E))),
     probe("日线-后复权 600519", "东方财富", keep("em_hfq", lambda: P._fetch_daily_from("东方财富", "600519", "hfq", S, E))),
     probe("日线-不复权 600519", "腾讯财经", keep("tx_raw", lambda: P._fetch_daily_from("腾讯财经", "600519", "", S, E))),
     probe("实时报价（5只）", "腾讯财经", lambda: P._tx_quotes(["sh600519", "sz000001", "sz300750", "sh688981", "bj920819"])),
     probe("全市场快照", "东方财富", P._spot_em, timeout=120),
-    probe("全市场快照", "腾讯财经", P._spot_tx, timeout=120),
+    probe("全市场快照（逐页）", "腾讯财经", spot_with_list, timeout=150),
+    probe("全市场快照（批量报价）", "腾讯财经", P._spot_batch, timeout=120),
     probe("全市场快照", "新浪财经", P._spot_sina, timeout=180),
     probe("沪深300 价格指数", "新浪财经", lambda: ak.index_zh_daily_sina(symbol="sh000300")),
     probe("沪深300 全收益指数", "中证指数公司", lambda: ak.index_hist_csindex(symbol="H00300", start_date=S, end_date=E)),
@@ -97,7 +123,7 @@ results += [
     probe("个股资金流 600519", "东方财富", lambda: ak.stock_fund_flow_individual_hist_em(symbol="600519", market="sh")),
     probe("涨停池（最近交易日）", "东方财富", lambda: ak.stock_zt_pool_em(date=(store.get("sina_raw")["date"].max() if store.get("sina_raw") is not None else TODAY).strftime("%Y%m%d"))),
     probe("人气榜", "东方财富", lambda: ak.stock_hot_rank_em()),
-    probe("热搜榜", "百度股市通", lambda: ak.stock_hot_search_baidu(symbol="A股", date=E, time="今日")),
+    probe("热搜榜", "百度股市通", baidu_hot),
     probe("行业一览", "同花顺", lambda: ak.stock_board_industry_summary_ths()),
     probe("行业资金流 5日", "同花顺", lambda: ak.stock_fund_flow_industry_ths(symbol="5日排行")),
     probe("财务摘要 600519", "新浪财经", lambda: ak.stock_financial_abstract(symbol="600519")),
@@ -110,6 +136,11 @@ if not QUICK:
         probe("业绩报表（全市场）", "东方财富", lambda: ak.stock_yjbb_em(date="20260930"), timeout=240),
         probe("资产负债表（全市场）", "东方财富", lambda: ak.stock_zcfz_em(date="20260930"), timeout=240),
     ]
+
+results = [r for r in results if r]
+if ONLY:
+    print(f"\n{sum(r['ok'] for r in results)}/{len(results)} 个接口可用（只试了名称里带“{ONLY}”的，没有写文件）")
+    os._exit(0)
 
 # 跨源一致性：同一只股票、同一天的不复权收盘价
 cross = {}
