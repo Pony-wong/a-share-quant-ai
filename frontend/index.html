@@ -1,13 +1,25 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="dark">
+<html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='6' fill='%23257de0'/><path d='M6 22l6-7 5 4 9-11' stroke='white' stroke-width='3' fill='none'/></svg>" />
-    <title>A-Share Quant AI · A股智能量化分析平台</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="description" content="用大白话看懂 A 股：本机运行、数据免费、不连接证券账户。" />
+    <meta name="theme-color" content="#f4f4f1" />
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='9' fill='%2317171a'/><g fill='%23fff'><rect x='7' y='13' width='4' height='12' rx='2'/><rect x='14' y='7' width='4' height='18' rx='2'/></g><rect x='21' y='10' width='4' height='9' rx='2' fill='%23ff7467'/></svg>" />
+    <title>A-Share Quant AI · 用大白话看懂 A 股</title>
+    <script>
+      // 在页面画出来之前就定好深浅色，避免闪一下
+      (function () {
+        var t = 'auto'
+        try { t = localStorage.getItem('asq-look') || 'auto' } catch (e) { /* 无痕窗口 */ }
+        if (t === 'auto') t = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
+        document.documentElement.dataset.theme = t
+      })()
+    </script>
   </head>
   <body>
     <div id="root"></div>
+    <noscript>这个页面需要浏览器开启 JavaScript。</noscript>
     <script type="module" src="/src/main.jsx"></script>
   </body>
 </html>
