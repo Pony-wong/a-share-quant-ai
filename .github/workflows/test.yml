@@ -70,7 +70,13 @@ jobs:
         run: |
           python="$PWD/.env/bin/python"
           [ -x "$python" ] || python="$PWD/.env/Scripts/python.exe"
-          cd backend && "$python" -m pytest -q tests -p no:cacheprovider
+          cd backend
+          if ! "$python" -m pytest -q tests -p no:cacheprovider --tb=short 2>&1 | tee ../test.log; then
+            # 把失败原因写到公开的运行页面上，不登录也能看到
+            text=$(grep -E '^(E  |FAILED|ERROR)|^tests.*: in ' ../test.log | cut -c1-300 | head -40 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            echo "::error title=离线测试没有通过::$text"
+            exit 1
+          fi
         env:
           HTTP_PROXY: http://127.0.0.1:9
           HTTPS_PROXY: http://127.0.0.1:9
