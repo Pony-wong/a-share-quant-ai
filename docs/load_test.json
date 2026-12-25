@@ -1,0 +1,69 @@
+{
+ "duration_s": 120,
+ "concurrency": 8,
+ "total_requests": 993,
+ "errors": 0,
+ "rss_mb_before": 459.1,
+ "rss_mb_peak": 471.3,
+ "rss_mb_after": 462.9,
+ "cpu_pct_mean": 78.7,
+ "cpu_pct_max": 246.4,
+ "endpoints": {
+  "GET /kline/{s}": {
+   "n": 294,
+   "p50_ms": 88,
+   "p95_ms": 117,
+   "max_ms": 183,
+   "errors": 0
+  },
+  "GET /learn": {
+   "n": 82,
+   "p50_ms": 1,
+   "p95_ms": 3,
+   "max_ms": 7,
+   "errors": 0
+  },
+  "GET /ml/predictions": {
+   "n": 48,
+   "p50_ms": 4,
+   "p95_ms": 8,
+   "max_ms": 14,
+   "errors": 0
+  },
+  "GET /status": {
+   "n": 101,
+   "p50_ms": 1,
+   "p95_ms": 2,
+   "max_ms": 7,
+   "errors": 0
+  },
+  "GET /stock/{s}/rule-stats": {
+   "n": 113,
+   "p50_ms": 24,
+   "p95_ms": 51,
+   "max_ms": 73,
+   "errors": 0
+  },
+  "GET /stock/{s}/signals": {
+   "n": 201,
+   "p50_ms": 3018,
+   "p95_ms": 3276,
+   "max_ms": 4665,
+   "errors": 0
+  },
+  "POST /backtest/run": {
+   "n": 109,
+   "p50_ms": 3073,
+   "p95_ms": 3334,
+   "max_ms": 4645,
+   "errors": 0
+  },
+  "POST /ml/predict": {
+   "n": 45,
+   "p50_ms": 496,
+   "p95_ms": 850,
+   "max_ms": 930,
+   "errors": 0
+  }
+ }
+}

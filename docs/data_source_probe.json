@@ -1,0 +1,207 @@
+{
+ "run_at": "2026-12-13T14:59:32+08:00",
+ "ok": 17,
+ "total": 24,
+ "results": [
+  {
+   "name": "交易日历",
+   "source": "新浪财经",
+   "seconds": 1.92,
+   "rows": 8797,
+   "latest": "2026-12-31",
+   "ok": true
+  },
+  {
+   "name": "日线-不复权 600519",
+   "source": "新浪财经",
+   "seconds": 4.14,
+   "rows": 713,
+   "latest": "2026-12-11",
+   "ok": true
+  },
+  {
+   "name": "日线-后复权 600519",
+   "source": "新浪财经",
+   "seconds": 6.18,
+   "rows": 713,
+   "latest": "2026-12-11",
+   "ok": true
+  },
+  {
+   "name": "日线-不复权 600519",
+   "source": "东方财富",
+   "ok": false,
+   "seconds": 2.42,
+   "error": "DataUnavailable: 东方财富历史: Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。"
+  },
+  {
+   "name": "日线-后复权 600519",
+   "source": "东方财富",
+   "ok": false,
+   "seconds": 0.0,
+   "error": "DataUnavailable: 东方财富历史 冷却中（约 599 秒后重试）"
+  },
+  {
+   "name": "日线-不复权 600519",
+   "source": "腾讯财经",
+   "seconds": 5.75,
+   "rows": 713,
+   "latest": "2026-12-11",
+   "ok": true
+  },
+  {
+   "name": "实时报价（5只）",
+   "source": "腾讯财经",
+   "seconds": 1.79,
+   "rows": 5,
+   "latest": null,
+   "ok": true
+  },
+  {
+   "name": "全市场快照",
+   "source": "东方财富",
+   "ok": false,
+   "seconds": 2.12,
+   "error": "DataUnavailable: 东方财富行情: Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。"
+  },
+  {
+   "name": "全市场快照",
+   "source": "腾讯财经",
+   "seconds": 51.47,
+   "rows": 5583,
+   "latest": null,
+   "ok": true
+  },
+  {
+   "name": "全市场快照",
+   "source": "新浪财经",
+   "ok": false,
+   "seconds": 113.25,
+   "error": "DataUnavailable: 新浪财经: ConnectionError: ('Connection aborted.', RemoteDisconnected('Remote end closed connection without response'))"
+  },
+  {
+   "name": "沪深300 价格指数",
+   "source": "新浪财经",
+   "seconds": 3.25,
+   "rows": 6050,
+   "latest": "2026-12-11",
+   "ok": true
+  },
+  {
+   "name": "沪深300 全收益指数",
+   "source": "中证指数公司",
+   "seconds": 2.86,
+   "rows": 714,
+   "latest": "2026-12-11",
+   "ok": true
+  },
+  {
+   "name": "公告列表 600519",
+   "source": "巨潮资讯",
+   "seconds": 17.45,
+   "rows": 24,
+   "latest": "2026-12-12",
+   "ok": true
+  },
+  {
+   "name": "公司概况 600519",
+   "source": "巨潮资讯",
+   "seconds": 2.21,
+   "rows": 1,
+   "latest": null,
+   "ok": true
+  },
+  {
+   "name": "个股资金流 600519",
+   "source": "东方财富",
+   "ok": false,
+   "seconds": 2.0,
+   "error": "Push2RateLimitError: 东方财富 push2 行情服务器断开了连接，通常是短时间内请求过多，当前 IP 被临时限流。首次限流一般约 5 分钟后恢复，反复触发后可能需要 40 分钟以上；等待期间不要重复调用东方财富的行情接口，否则会延长限流。"
+  },
+  {
+   "name": "涨停池（最近交易日）",
+   "source": "东方财富",
+   "seconds": 2.19,
+   "rows": 57,
+   "latest": null,
+   "ok": true
+  },
+  {
+   "name": "人气榜",
+   "source": "东方财富",
+   "ok": false,
+   "seconds": 4.13,
+   "error": "JSONDecodeError: Expecting value: line 1 column 1 (char 0)"
+  },
+  {
+   "name": "热搜榜",
+   "source": "百度股市通",
+   "ok": false,
+   "seconds": 3.18,
+   "error": "KeyError: 'list'"
+  },
+  {
+   "name": "行业一览",
+   "source": "同花顺",
+   "seconds": 4.48,
+   "rows": 90,
+   "latest": null,
+   "ok": true
+  },
+  {
+   "name": "行业资金流 5日",
+   "source": "同花顺",
+   "seconds": 4.96,
+   "rows": 90,
+   "latest": null,
+   "ok": true
+  },
+  {
+   "name": "财务摘要 600519",
+   "source": "新浪财经",
+   "seconds": 2.65,
+   "rows": 80,
+   "latest": null,
+   "ok": true
+  },
+  {
+   "name": "财务指标 600519",
+   "source": "新浪财经",
+   "seconds": 5.74,
+   "rows": 11,
+   "latest": "2026-09-30",
+   "ok": true
+  },
+  {
+   "name": "上交所退市股票",
+   "source": "上交所",
+   "seconds": 5.07,
+   "rows": 163,
+   "latest": null,
+   "ok": true
+  },
+  {
+   "name": "沪深300 成分股",
+   "source": "中证指数公司",
+   "seconds": 3.12,
+   "rows": 300,
+   "latest": "2026-12-11",
+   "ok": true
+  }
+ ],
+ "cross_source": {
+  "close_raw sina_raw vs tx_raw": {
+   "days": 713,
+   "max_abs_diff": 0.0,
+   "days_diff_gt_0.01": 0,
+   "dates_only_in_sina_raw": 0,
+   "dates_only_in_tx_raw": 0
+  },
+  "sina_adj_factor_steps": {
+   "distinct_factor_values": 48,
+   "min": 8.071833625896284,
+   "max": 8.882516712798848,
+   "note": "因子只在除权除息日跳变；值的个数≈期间分红次数+1"
+  }
+ }
+}

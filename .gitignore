@@ -1,0 +1,18 @@
+# 运行环境与依赖
+.env/
+__pycache__/
+*.pyc
+.pytest_cache/
+frontend/node_modules/
+
+# 私人数据：自选股、持仓、模拟账户、通知密钥、日志。绝不要提交
+/data/
+*.duckdb
+*.duckdb.wal
+*.log
+
+# 本机工具配置
+.claude/
+.vscode/
+.idea/
+.DS_Store
