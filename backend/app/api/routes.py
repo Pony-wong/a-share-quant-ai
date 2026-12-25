@@ -2,31 +2,111 @@
 from __future__ import annotations
 
 import json
-from datetime import date, timedelta
-from typing import Any
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timedelta
+from typing import Any, Callable
 
 import numpy as np
 import polars as pl
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from ..config import DISCLAIMER, SETTINGS
+from ..config import CN_TZ, DISCLAIMER, SETTINGS
 from ..data import fundamentals, provider
 from ..data.cache import now_cn
+from ..data.calendar import CLOSE_SETTLED
 from ..db import get_db
 from ..education import content as edu
 from ..quant import backtest as bt
 from ..quant import factors, market, ml, plain, risk, rules, signals
 from ..quant.indicators import INDICATOR_COLUMNS, add_all
 from ..quant.metrics import clean
-from ..services import monitor, notify, paper, predlog
+from ..services import monitor, notify, paper, predlog, settings
 from . import jobs
 
 router = APIRouter(prefix="/api")
 
 
-def _err(e: Exception, code: int = 503):
-    raise HTTPException(status_code=code, detail=str(e))
+def _err(e: Exception, code: int | None = None):
+    """统一报错：输入不对（ValueError，包括不是有效的股票代码）→ 400；数据源暂时取不到 → 503。"""
+    msg = str(e.args[0]) if isinstance(e, KeyError) and e.args else str(e)        # str(KeyError("x")) 会多出一层引号
+    raise HTTPException(status_code=code or (400 if isinstance(e, ValueError) else 503), detail=msg) from e
+
+
+def known_stock(symbol: str) -> tuple[str, str]:
+    """核对代码确实是一只沪深北 A 股，返回 (代码, 名称)。
+    不是有效代码、或查无此股 → BadSymbol（400）；名单里没有、又暂时连不上行情源 → DataUnavailable（503）。"""
+    code = provider.normalize_symbol(symbol)
+    if rules.board_of(code) == "其他":
+        raise provider.BadSymbol(f"{code} 不是沪深北 A 股的代码（基金、债券、B 股和指数暂不支持）")
+    lst = provider.cache.get_frame_any_age("stock_list")
+    names = lst[0].filter(pl.col("symbol") == code)["name"].to_list() if lst else []
+    if names:
+        return code, names[0]
+    q = provider.get_quotes([code])[0].get(code) or {}          # 名单每天收盘后才更新，当天上市的新股要问实时报价
+    if not q.get("name"):
+        raise provider.BadSymbol(f"没有代码是 {code} 的股票，请核对一下")
+    if q.get("suspended") and (q.get("limit_up") or 0) < 0 and not rules.is_new_no_limit(q["name"]):       # 退市后仍查得到名字，但没有涨跌停价、也没有成交
+        raise provider.BadSymbol(f"{code} {plain.tidy_name(q['name'])} 已经退市，不能再买卖了")
+    return code, q["name"]
+
+
+def stock_code(symbol: str) -> str:
+    """路径里的股票代码。先核对再去下载：输错的代码会让几个数据源接连报错、进入冷却，连累其他股票也查不了。"""
+    try:
+        return known_stock(symbol)[0]
+    except (provider.DataUnavailable, ValueError) as e:
+        _err(e)
+
+
+NO_BARS = pl.DataFrame(schema={"date": pl.Date, "open": pl.Float64, "close": pl.Float64, "volume": pl.Float64})
+
+
+def is_first_day(q: dict) -> bool:
+    """今天是不是上市第一天：名称以 N 开头，而且报价就是今天的（第一天是周五的话，周末名称还没变，但日线已经有了）。
+    这一天还没有日线，去各个数据源白问一圈只会接连报错，让它们进入冷却、连累其他股票，所以要先认出来。"""
+    return str(q.get("name") or "").startswith("N") and rules.is_new_no_limit(q["name"]) and q.get("date") == str(now_cn().date())
+
+
+def _listed_today(code: str) -> bool:
+    if not _name_of(code).startswith("N"):
+        return False
+    try:
+        return is_first_day(provider.get_quotes([code])[0].get(code) or {})      # 名单收盘后才更新，第二天白天里面还是 N，要看实时名称
+    except provider.DataUnavailable:
+        return False
+
+
+def bars_code(code: str = Depends(stock_code)) -> str:
+    """要用历史日线的接口用这个来核对代码。"""
+    if _listed_today(code):
+        _err(ValueError("今天是上市第一天，还没有历史走势可看"))
+    return code
+
+
+def _bars_err(e: Exception):
+    """给大白话页面用：历史价格取不到时先说人话，技术细节放在括号里。"""
+    if isinstance(e, ValueError):
+        _err(e)
+    raise HTTPException(status_code=503, detail=f"历史价格暂时取不到，过几分钟再试一次。（{str(e)[:150]}）") from e
+
+
+def load_ready(name: str, keys: list[str], fn: Callable[..., tuple[Any, provider.Meta]], errors: list[str]) -> tuple[Any, provider.Meta | None, bool]:
+    """页面用的取数方式，不让页面等：有缓存就直接给（旧的同时在后台更新）；从来没抓过的放到后台去抓，这次先空着。
+    返回 (数据, meta, 是否正在后台更新)。"""
+    try:
+        have = get_db().execute(f"SELECT count(*) FROM blob_cache WHERE key IN ({','.join('?' * len(keys))})", keys)[0][0]
+        if have < len(keys):
+            busy = provider.refresh_in_background(keys[0], lambda: fn(wait=True))
+            errors.append(f"{name}正在后台获取，稍等几秒" if busy else f"{name}暂时取不到，过一会儿再试")
+            return None, None, busy
+        data, meta = fn()
+        return data, meta, bool(meta.extra.get("refreshing"))
+    except provider.DataUnavailable as e:
+        errors.append(f"{name}：{e}")
+        return None, None, False
 
 
 def frame_cols(df: pl.DataFrame) -> dict[str, list]:
@@ -82,7 +162,7 @@ def indices():
 
 # =========================== 个股 ===========================
 @router.get("/kline/{symbol}")
-def kline(symbol: str, period: str = "daily", adjust: str = "qfq", limit: int = 1500, markers: bool = True):
+def kline(symbol: str = Depends(bars_code), period: str = "daily", adjust: str = "qfq", limit: int = 1500, markers: bool = True):
     if period not in ("daily", "weekly", "monthly") or adjust not in ("qfq", "hfq", "none"):
         _err(ValueError("参数错误"), 400)
     try:
@@ -103,17 +183,16 @@ def kline(symbol: str, period: str = "daily", adjust: str = "qfq", limit: int = 
 
 
 def _name_of(code: str) -> str:
+    """股票名称；暂时查不到时返回空字符串。"""
     try:
-        q, _ = provider.get_quotes([code])
-        return (q.get(code) or {}).get("name", "")
-    except provider.DataUnavailable:
+        return known_stock(code)[1]
+    except (provider.DataUnavailable, ValueError):
         return ""
 
 
 @router.get("/stock/{symbol}/signals")
-def stock_signals(symbol: str):
+def stock_signals(code: str = Depends(bars_code)):
     try:
-        code = provider.normalize_symbol(symbol)
         df, meta = provider.get_kline(code, "daily", "qfq", live=False)
     except (provider.DataUnavailable, ValueError) as e:
         _err(e)
@@ -126,84 +205,128 @@ def stock_signals(symbol: str):
 @router.get("/hot/plain")
 def hot_plain(limit: int = Query(8, ge=1, le=20)):
     """每日最火：热度榜 + 全市场快照 + 涨停池，翻译成大白话。不排“谁更会涨”。"""
-    import unicodedata
-    try:
-        hot, meta = provider.get_hot_list()
-        spot, smeta = provider.get_spot()
-    except provider.DataUnavailable as e:
-        _err(e)
-    norm = lambda x: "".join(unicodedata.normalize("NFKC", str(x or "")).split()).upper()  # noqa: E731
-    by_code = {r["symbol"]: r for r in spot.to_dicts()}
-    by_name = {norm(r["name"]): r for r in by_code.values()}
-    zts = {}
-    try:
-        zt = provider.get_limit_pools()[0].get("zt")
-        if zt is not None and not zt.is_empty():
-            zts = {r["代码"]: r for r in zt.to_dicts()}
-    except provider.DataUnavailable:
-        pass
-    rows, seen = [], set()
-    for h in hot:
-        r = by_code.get(h.get("symbol") or "") or by_name.get(norm(h.get("name")))
-        if not r or r["symbol"] in seen:
-            continue
-        seen.add(r["symbol"])
-        at_limit = False
-        if r.get("price") and r.get("change") is not None:
-            up = rules.limit_prices(r["price"] - r["change"], rules.limit_pct(r["symbol"], now_cn().date(), "ST" in r["name"]))[0]
-            at_limit = abs(r["price"] - up) < 0.005
-        rows.append({"symbol": r["symbol"], "name": r["name"], "price": r.get("price"), "pct_chg": r.get("pct_chg"),
-                     "board": rules.board_of(r["symbol"]), **plain.explain_hot(r, zts.get(r["symbol"]), at_limit)})
-        if len(rows) >= limit:
-            break
-    return wrap(rows, meta, spot_meta=smeta.dict())
+    from .home import hot_rows                     # 和首页用同一套解读，两处说法才不会打架
+    errors: list[str] = []
+    hot, meta, b1 = load_ready("热度榜", ["hot:list"], provider.get_hot_list, errors)
+    spot, smeta, b2 = load_ready("全市场行情", ["spot"], provider.get_spot, errors)
+    if hot is None or spot is None:
+        if not (b1 or b2):
+            _err(provider.DataUnavailable("；".join(errors)))
+        return wrap([], provider.Meta(source="", fetched_at="", note="；".join(errors), extra={"refreshing": True}))
+    day = smeta.extra["date"]
+    pools, _, b3 = load_ready("涨停名单", [f"pool:{k}:{day}" for k in ("zt", "dt", "zb")],
+                              lambda wait=False: provider.get_limit_pools(date.fromisoformat(day), wait=wait), errors)
+    zt = (pools or {}).get("zt")
+    zts = {r["代码"]: r for r in zt.to_dicts()} if zt is not None and not zt.is_empty() else {}
+    followed = {r[0] for r in get_db().execute("SELECT symbol FROM watchlist")}
+    meta.extra["refreshing"] = b1 or b2 or b3
+    return wrap(hot_rows(hot, spot, zts, settings.get()["boards"], followed)[:limit], meta, spot_meta=smeta.dict())
+
+
+NOTICE_WAIT_S = 3.0      # 个股页最多为公告等几秒
+
+
+def _notices_later(code: str, limit_s: float | None = None) -> Callable[[], tuple[list[dict], bool]]:
+    """马上在后台开始取最近一周的公告，并返回一个“拿结果”的函数：从现在起最多等 3 秒，没取到就先空着，
+    后台取好后下次打开就有。公告只是补充信息，不能让整张卡等它。结果为 (公告, 是否还在取)。"""
+    limit_s = NOTICE_WAIT_S if limit_s is None else limit_s
+    box, done, began = [], threading.Event(), time.monotonic()
+
+    def fetch():
+        try:
+            box.append(provider.get_notices(code, 7)[0][:2])
+        finally:
+            done.set()
+    busy = provider.refresh_in_background(f"notice:{code}:7", fetch)
+
+    def collect() -> tuple[list[dict], bool]:
+        if busy:
+            done.wait(max(0.0, limit_s - (time.monotonic() - began)))
+        return (box[0] if box else []), busy and not done.is_set()
+    return collect
 
 
 @router.get("/stock/{symbol}/odds")
-def stock_odds(symbol: str):
+def stock_odds(code: str = Depends(stock_code)):
     """这只股票过去出现类似走势之后，真实涨跌了几次；附最近一周的公告标题（事实线索，不做因果判断）。"""
-    try:
-        code = provider.normalize_symbol(symbol)
-        df, meta = provider.get_kline(code, "daily", "hfq", live=False)
-    except (provider.DataUnavailable, ValueError) as e:
-        _err(e)
-    res = plain.after_similar_days(df, [rules.limit_pct(code, d) for d in df["date"].to_list()])
-    try:
-        res["notices"] = provider.get_notices(code, 7)[0][:2]
-    except Exception:  # noqa: BLE001  公告只是补充信息，失败不影响主体
-        res["notices"] = []
-    return wrap({**res, "date": str(df["date"][-1])}, meta)
+    collect, now = _notices_later(code), now_cn()
+    if _listed_today(code):                                                # 没有历史可数，也不去下载
+        df, meta = NO_BARS, provider.Meta("腾讯财经", now.isoformat(timespec="seconds"))
+    else:
+        try:
+            df, meta = provider.get_kline(code, "daily", "hfq", live="closed")
+        except (provider.DataUnavailable, ValueError) as e:
+            _bars_err(e)
+    res = plain.after_similar_days(df, plain.day_limits(df, code, _name_of(code)))
+    res["notices"], waiting = collect()
+    if waiting:
+        meta.extra["refreshing"] = True
+    last = df["date"][-1] if len(df) else None
+    cal, _ = provider.get_calendar()
+    return wrap({**res, "date": str(last) if last else None, "basis": "closed" if last == cal.quote_date(now) else "previous"}, meta)
+
+
+def _price_label(q: dict, last_bar: date | None, state: str, suspended: bool, today: date) -> str:
+    """现价旁边的一句说明：这是什么时候的价格。"""
+    if not q.get("price"):
+        return f"{last_bar.month} 月 {last_bar.day} 日的收盘价，最新报价暂时取不到" if last_bar else "暂时取不到价格"
+    if suspended:
+        return "停牌中，这是停牌前的价格"
+    day = date.fromisoformat(q["date"]) if q.get("date") else None
+    if day == today:
+        return {"交易中": "交易中，价格还在变", "午间休市": "午间休市，下午 1 点继续", "已收盘": "今天的收盘价"}.get(state, "今天还没开盘，这是上一个收盘价")
+    return (f"{day.month} 月 {day.day} 日的收盘价" if day else "最近一次收盘价") + ("，今天还没开盘" if state in ("盘前", "集合竞价") else "")
 
 
 @router.get("/stock/{symbol}/plain")
-def stock_plain(symbol: str):
+def stock_plain(code: str = Depends(stock_code)):
     """大白话总结：只用已缓存的全市场快照和财报，不触发额外的大批量下载。"""
-    try:
-        code = provider.normalize_symbol(symbol)
-        df, meta = provider.get_kline(code, "daily", "qfq", live=False)
-    except (provider.DataUnavailable, ValueError) as e:
-        _err(e)
-    quote = {}
-    try:
-        quote = provider.get_quotes([code])[0].get(code) or {}
-    except provider.DataUnavailable:
-        pass
-    name = quote.get("name") or ""
+    now = now_cn()
+    cal, _ = provider.get_calendar()
+    state, name, q = cal.session_state(now), _name_of(code), {}
+    with ThreadPoolExecutor(2) as pool:                                    # 日线和报价同时取，谁也不等谁
+        bars = None if name.startswith("N") else pool.submit(provider.get_kline, code, "daily", "qfq", "closed")
+        quote = pool.submit(provider.get_quotes, [code])
+        try:
+            q = dict(quote.result()[0].get(code) or {})
+        except provider.DataUnavailable:
+            pass
+        name = q.get("name") or name
+        if is_first_day(q):                                                # 今天第一天上市，还没有历史日线可下载
+            df, meta = NO_BARS, provider.Meta("腾讯财经", now.isoformat(timespec="seconds"))
+        else:
+            try:
+                df, meta = bars.result() if bars else provider.get_kline(code, "daily", "qfq", "closed")
+            except (provider.DataUnavailable, ValueError) as e:
+                _bars_err(e)
     spot = provider.cache.get_frame_any_age("spot")
+    if state in ("盘前", "集合竞价") and spot and q:                        # 开盘前所有股票的成交量都是 0，停没停牌要看上一个交易日
+        v = spot[0].filter(pl.col("symbol") == code)["volume"].to_list()
+        q["suspended"] = bool(v) and not v[0]
     snap = fundamentals.cached_snapshot()
-    fund = None
-    if snap is not None:
-        rows = snap[0].filter(pl.col("symbol") == code).to_dicts()
-        fund = rows[0] if rows else None
-    res = plain.summarize(df, signals.analyze(df, is_st="ST" in name), quote.get("pe_ttm"),
-                          spot[0]["pe_ttm"].to_list() if spot else None, fund)
-    if "ST" in name:
-        res["headline"] = "这是风险警示股（ST），有退市风险。" + res["headline"]
-    return wrap({**res, "symbol": code, "name": name, "price": quote.get("price"), "pct_chg": quote.get("pct_chg")}, meta)
+    fund = next(iter(snap[0].filter(pl.col("symbol") == code).to_dicts()), {}) if snap else None      # 没下载过 → None；下载过但没有这家 → {}
+    analysis = signals.analyze(df, is_st="ST" in name) if len(df) else {}
+    res = plain.summarize(df, analysis, q.get("pe_ttm"), spot[0]["pe_ttm"].to_list() if spot else None, fund)
+    closes, days = df["close"].to_list(), df["date"].to_list()
+    qday = date.fromisoformat(q["date"]) if q.get("date") else None
+    if days and qday and q.get("prev_close") and days[-1] < qday and days[-1] == cal.prev_trading_day(qday):
+        k = q["prev_close"] / closes[-1]                                   # 今天是除权除息日时，把以前的价格换算到和现价同一口径
+        closes = [c * k for c in closes] if abs(k - 1) > 1e-4 else closes
+    price = q.get("price") or (closes[-1] if closes else None)
+    res["headline"] = "".join(f"{x}。" for x in plain.status_notes(name, price, code)) + res["headline"]
+    st = settings.get()
+    can_buy, buy_note = plain.buyable(code, name, st["boards"])
+    suspended = bool(q.get("suspended"))
+    return wrap({**res, "symbol": code, "name": plain.tidy_name(name), "price": price, "change": q.get("change"), "pct_chg": q.get("pct_chg"),
+                 "tone": plain.tone_of(q.get("pct_chg")), "tag": plain.tag_of({**q, "symbol": code, "name": name}) if q else None,
+                 "suspended": suspended, "board": rules.board_of(code), "can_buy": can_buy, "buy_note": buy_note,
+                 "followed": bool(get_db().execute("SELECT 1 FROM watchlist WHERE symbol=?", [code])),
+                 "state_label": _price_label(q, days[-1] if days else None, state, suspended, now.date()), "quote_time": q.get("time"),
+                 "cost": plain.cost_card(price, code, name, now.date(), st["budget"]), "year": plain.year_range(closes, days, price)}, meta)
 
 
 @router.get("/stock/{symbol}/rule-stats")
-def rule_stats(symbol: str):
+def rule_stats(symbol: str = Depends(bars_code)):
     try:
         df, meta = provider.get_kline(symbol, "daily", "hfq", live=False)
     except (provider.DataUnavailable, ValueError) as e:
@@ -212,7 +335,7 @@ def rule_stats(symbol: str):
 
 
 @router.get("/stock/{symbol}/financials")
-def financials(symbol: str):
+def financials(symbol: str = Depends(stock_code)):
     try:
         data, meta = provider.get_financials(symbol)
     except (provider.DataUnavailable, ValueError) as e:
@@ -221,10 +344,9 @@ def financials(symbol: str):
 
 
 @router.get("/stock/{symbol}/quality")
-def data_quality(symbol: str):
+def data_quality(code: str = Depends(bars_code)):
     """日线数据质量报告（不复权价格）。"""
     try:
-        code = provider.normalize_symbol(symbol)
         bars, meta = provider.get_daily_bars(code)
         cal, _ = provider.get_calendar()
     except (provider.DataUnavailable, ValueError) as e:
@@ -233,7 +355,7 @@ def data_quality(symbol: str):
 
 
 @router.get("/stock/{symbol}/fundamentals-pit")
-def fundamentals_pit(symbol: str):
+def fundamentals_pit(symbol: str = Depends(stock_code)):
     """时点正确的财务指标序列：每期数据从实际公告日的下一个交易日起才可用。"""
     try:
         df, meta = fundamentals.pit_series(symbol)
@@ -245,7 +367,7 @@ def fundamentals_pit(symbol: str):
 
 
 @router.get("/stock/{symbol}/notices")
-def notices(symbol: str, days: int = 180):
+def notices(symbol: str = Depends(stock_code), days: int = 180):
     try:
         data, meta = provider.get_notices(symbol, days)
     except (provider.DataUnavailable, ValueError) as e:
@@ -254,7 +376,7 @@ def notices(symbol: str, days: int = 180):
 
 
 @router.get("/stock/{symbol}/fundflow")
-def fundflow(symbol: str):
+def fundflow(symbol: str = Depends(stock_code)):
     try:
         data, meta = provider.get_fund_flow(symbol)
     except (provider.DataUnavailable, ValueError) as e:
@@ -263,7 +385,7 @@ def fundflow(symbol: str):
 
 
 @router.get("/stock/{symbol}/profile")
-def profile(symbol: str):
+def profile(symbol: str = Depends(stock_code)):
     try:
         data, meta = provider.get_profile(symbol)
     except Exception as e:  # noqa: BLE001
@@ -274,17 +396,13 @@ def profile(symbol: str):
 # =========================== 市场 ===========================
 @router.get("/market/overview")
 def market_overview():
-    errors = []
-    spot, smeta = None, None
-    try:
-        spot, smeta = provider.get_spot()
-    except provider.DataUnavailable as e:
-        errors.append(str(e))
-    pools, pmeta = {}, None
-    try:
-        pools, pmeta = provider.get_limit_pools()
-    except provider.DataUnavailable as e:
-        errors.append(str(e))
+    errors: list[str] = []
+    spot, smeta, b1 = load_ready("全市场行情", ["spot"], provider.get_spot, errors)
+    cal, _ = provider.get_calendar()
+    day = date.fromisoformat(smeta.extra["date"]) if smeta else cal.quote_date(now_cn())       # 涨跌停名单要和行情是同一天
+    pools, pmeta, b2 = load_ready("涨跌停名单", [f"pool:{k}:{day}" for k in ("zt", "dt", "zb")],
+                                  lambda wait=False: provider.get_limit_pools(day, wait=wait), errors)
+    pools = pools or {}
     zt, dt, zb = (pools.get(k) for k in ("zt", "dt", "zb"))
     cnt = lambda d: None if d is None else len(d)  # noqa: E731
     max_lb = int(zt["连板数"].max()) if zt is not None and not zt.is_empty() and "连板数" in zt.columns else (0 if zt is not None else None)
@@ -301,28 +419,28 @@ def market_overview():
             pl.col("代码").alias("symbol"), pl.col("名称").alias("name"), pl.col("连板数").alias("lianban"),
             pl.col("所属行业").alias("industry"), pl.col("首次封板时间").alias("first_time"), pl.col("炸板次数").alias("broken")).to_dicts()
     return clean({"sentiment": senti, "top": top, "ladder": ladder, "hot_industries": market.hot_industries_from_pool(zt),
-                  "meta": {"spot": smeta.dict() if smeta else None, "pools": pmeta.dict() if pmeta else None}, "errors": errors})
+                  "meta": {"spot": smeta.dict() if smeta else None, "pools": pmeta.dict() if pmeta else None, "extra": {"refreshing": b1 or b2}},
+                  "refreshing": b1 or b2, "errors": errors})
 
 
 @router.get("/market/rotation")
 def market_rotation():
-    ranks, metas, errors = {}, [], []
-    try:
-        s, m = provider.get_industry_summary()
+    ranks, metas, errors, busy = {}, [], [], False
+    s, m, b = load_ready("今日行业涨跌", ["industry:summary"], provider.get_industry_summary, errors)
+    busy |= b
+    if s is not None:
         ranks["今日"] = s.select("name", "pct_chg")
         metas.append(m.dict())
-    except provider.DataUnavailable as e:
-        errors.append(str(e))
-        s = None
     for h in ("5日排行", "10日排行", "20日排行"):
-        try:
-            df, m = provider.get_industry_rank(h)
+        df, m, b = load_ready(f"行业{h}", [f"industry:rank:{h}"], lambda wait=False, h=h: provider.get_industry_rank(h, wait=wait), errors)
+        busy |= b
+        if df is not None:
             ranks[h.replace("排行", "")] = df
             metas.append(m.dict())
-        except provider.DataUnavailable as e:
-            errors.append(str(e))
     rot = market.rotation_matrix(ranks)
-    return clean({"rotation": rot, "summary": s.to_dicts() if s is not None else [], "meta": metas[0] if metas else None, "errors": errors})
+    meta = metas[0] if metas else {"source": "", "fetched_at": "", "extra": {}}
+    meta["extra"] = {**meta["extra"], "refreshing": busy}
+    return clean({"rotation": rot, "summary": s.to_dicts() if s is not None else [], "meta": meta, "refreshing": busy, "errors": errors})
 
 
 @router.get("/market/industry/{name}")
@@ -340,30 +458,34 @@ def market_industry(name: str):
 
 @router.get("/market/hot")
 def market_hot():
-    try:
-        data, meta = provider.get_hot_list()
-    except provider.DataUnavailable as e:
-        _err(e)
+    errors: list[str] = []
+    data, meta, busy = load_ready("热度榜", ["hot:list"], provider.get_hot_list, errors)
+    if data is None:
+        if not busy:
+            _err(provider.DataUnavailable("；".join(errors)))
+        return wrap([], provider.Meta(source="", fetched_at="", note="；".join(errors), extra={"refreshing": True}))
     return wrap(data[:50], meta)
 
 
 @router.get("/market/sentiment-history")
 def sentiment_history(days: int = 15):
+    """最近若干个交易日收盘时的涨停、跌停只数。只读缓存；缺的日子放到后台补，不让页面等。"""
     cal, _ = provider.get_calendar()
-    end = cal.last_complete_bar_date(now_cn())
-    out = []
-    for d in cal.recent(min(days, 30), end):
-        try:
-            pools, _ = provider.get_limit_pools(d)
-        except provider.DataUnavailable:
+    now = now_cn()
+    out, missing = [], []
+    for d in cal.recent(max(1, min(days, 30)), cal.last_complete_bar_date(now)):
+        hit = {k: provider.cache.get_frame_any_age(f"pool:{k}:{d}") for k in ("zt", "dt", "zb")}
+        closed = datetime.combine(d, CLOSE_SETTLED, tzinfo=CN_TZ)
+        if any(h is None or h[2] < closed for h in hit.values()):           # 没抓过，或只在盘中抓过（不是当天的最终结果）
+            missing.append(d)
             continue
-        zt, dt, zb = (pools.get(k) for k in ("zt", "dt", "zb"))
-        if zt is None:
+        zt, dt, zb = (hit[k][0] for k in ("zt", "dt", "zb"))
+        if zt.is_empty():                                                   # 数据源只保留约一个月，更早的返回空表，不能当成“0 只涨停”
             continue
-        out.append({"date": str(d), "limit_up": len(zt), "limit_down": len(dt) if dt is not None else None,
-                    "broken": len(zb) if zb is not None else None,
-                    "max_lianban": int(zt["连板数"].max()) if not zt.is_empty() else 0})
-    return {"data": out, "meta": {"source": "东方财富涨跌停池", "note": "历史涨跌停数据可回溯约近一个月"}}
+        out.append({"date": str(d), "limit_up": len(zt), "limit_down": len(dt), "broken": len(zb), "max_lianban": int(zt["连板数"].max())})
+    busy = bool(missing) and provider.refresh_in_background("pool:history", lambda: [provider.get_limit_pools(d, wait=True) for d in missing])
+    note = "历史涨跌停数据可回溯约近一个月" + (f"；还有 {len(missing)} 天{'正在后台补' if busy else '暂时取不到'}" if missing else "")
+    return {"data": out, "meta": {"source": "东方财富涨跌停池", "note": note, "extra": {"refreshing": busy, "missing": [str(d) for d in missing]}}}
 
 
 # =========================== 选股 ===========================
@@ -389,15 +511,19 @@ class ScreenReq(BaseModel):
     exclude_st: bool = True
     exclude_bj: bool = False
     main_board_only: bool = False    # 只看沪深主板（无交易经验门槛）
+    max_lot_cost: float | None = Field(None, gt=0)     # 买一手最多花多少钱（元）；科创板一手按 200 股算
     top: int = 50
     tech: dict = Field(default_factory=dict)   # {ma_bull, macd_above, above_ma20, rsi_min, rsi_max, max_vol, top_k}
 
 
 def _screen(req: ScreenReq, progress=None) -> dict:
-    spot, meta = provider.get_spot()
+    if req.preset and req.preset not in factors.PRESETS:
+        raise ValueError(f"没有这套预设：{req.preset}")
     p = factors.PRESETS.get(req.preset or "", {})
     filters = req.filters or p.get("filters", [])
     weights = req.weights or p.get("weights", {})
+    factors.check_filters(filters)
+    spot, meta = provider.get_spot()
     df = factors.prepare(spot, req.exclude_st, req.exclude_bj, req.main_board_only)
     used_fund = [f.get("field") for f in filters if f.get("field") in factors.FUNDAMENTAL_FIELDS] + \
                 [k for k in weights if k in factors.FUNDAMENTAL_FIELDS]
@@ -408,6 +534,9 @@ def _screen(req: ScreenReq, progress=None) -> dict:
         fund_note = f"基本面：{snap[1].source}，{snap[1].note}，更新于 {snap[1].fetched_at}；未披露该期的股票取值为空（不会被基本面条件选中）"
     elif used_fund:
         raise provider.DataUnavailable("基本面数据尚未下载：请先点击“下载基本面数据”（约 1–2 分钟）")
+    missing = factors.missing_note(df, weights, filters)
+    if req.max_lot_cost:
+        df = df.filter(pl.col("lot_cost") <= req.max_lot_cost)
     universe = len(df)
     df = factors.apply_filters(df, filters)
     passed = len(df)
@@ -417,7 +546,7 @@ def _screen(req: ScreenReq, progress=None) -> dict:
     tech_note = None
     if req.tech and any(v not in (None, False) for k, v in req.tech.items() if k != "top_k"):
         k = min(int(req.tech.get("top_k", 30)), 60)
-        cands = rows[:k]
+        cands = df.head(k).to_dicts()          # 从全部结果里取，不受“显示几只”的限制
         kept = []
         for i, r in enumerate(cands):
             if progress:
@@ -431,10 +560,10 @@ def _screen(req: ScreenReq, progress=None) -> dict:
             r["tech"] = tc
             if tc["pass"]:
                 kept.append(r)
-        rows = kept
+        rows = kept[:max(req.top, 1)]
         tech_note = f"对因子得分前 {len(cands)} 名进行了技术面检查，{len(kept)} 只通过"
     return clean({"rows": rows, "universe": universe, "passed_filters": passed, "filters": filters, "weights": weights,
-                  "tech_note": tech_note, "meta": meta.dict(), "fund_note": fund_note,
+                  "tech_note": tech_note, "meta": meta.dict(), "fund_note": fund_note, "missing": missing[0], "missing_note": missing[1],
                   "warning": "因子值来自实时快照（当前时点），适合当下筛选；若要检验因子历史有效性需使用时点数据，避免未来函数。"})
 
 
@@ -444,7 +573,7 @@ def screener_run(req: ScreenReq):
         return {"job_id": jobs.submit("screener", lambda p: _screen(req, p))}
     try:
         return _screen(req)
-    except provider.DataUnavailable as e:
+    except (provider.DataUnavailable, ValueError) as e:
         _err(e)
 
 
@@ -475,12 +604,11 @@ def backtest_run(req: BacktestReq):
     if req.start and req.end and req.start >= req.end:
         _err(ValueError("开始日期必须早于结束日期"), 400)
     try:
-        code = provider.normalize_symbol(req.symbol)
+        code, name = known_stock(req.symbol)
         bars, meta = provider.get_daily_bars(code)
         bench, bmeta = provider.get_benchmark_daily()
     except (provider.DataUnavailable, ValueError) as e:
         _err(e)
-    name = _name_of(code)
     start = req.start or (bars["date"][-1] - timedelta(days=365 * 5))
     cfg = bt.BacktestConfig(initial_cash=req.initial_cash, slippage_bps=req.slippage_bps, commission_rate=req.commission_rate)
     if req.mode == "scan":
@@ -513,7 +641,7 @@ def backtest_rotation(req: RotationReq):
             syms, _ = provider.get_index_constituents("000300")
             note = "股票池为沪深300【当前】成分股：历史上被剔除/退市的股票不在池中，存在幸存者偏差，结果会被高估。"
         elif req.pool == "custom":
-            syms = req.symbols
+            syms = [known_stock(s)[0] for s in req.symbols]
             note = "自定义股票池：若池子是按“今天的表现”挑选的，回测结果会有严重的事后偏差。"
         else:
             syms = [r["symbol"] for r in get_db().query_dicts("SELECT symbol FROM watchlist")]
@@ -560,7 +688,7 @@ class MLReq(BaseModel):
 
 def _ml_inputs(symbol: str):
     try:
-        code = provider.normalize_symbol(symbol)
+        code = known_stock(symbol)[0]
         bars, meta = provider.get_kline(code, "daily", "hfq", live=False)
         bench, _ = provider.get_index_daily(SETTINGS.benchmark_symbol)
     except (provider.DataUnavailable, ValueError) as e:
@@ -583,7 +711,8 @@ def ml_predict(req: MLReq):
     res = ml.predict(bars, bench, req.horizon, req.model)
     if req.record and not res.get("error"):
         rec = predlog.record(code, res, source="manual")
-        res["logged"] = {"id": rec["id"], "hash": rec["hash"], "eligible": rec["eligible"], "entry_date": str(rec["entry_date"])} if rec else None
+        res["logged"] = {"id": rec["id"], "hash": rec["hash"], "eligible": rec["eligible"], "entry_date": str(rec["entry_date"]),
+                         "duplicate": rec["duplicate"], "created_at": rec["created_at"]} if rec else None
     return wrap(res, meta)
 
 
@@ -622,6 +751,7 @@ def watchlist():
             q, meta = provider.get_quotes([r["symbol"] for r in rows])
             for r in rows:
                 r["quote"] = q.get(r["symbol"])
+                r["name"] = (r["quote"] or {}).get("name") or r["name"]        # 新股、ST 会改名，以最新报价为准
         except provider.DataUnavailable:
             pass
     return wrap(rows, meta)
@@ -629,10 +759,20 @@ def watchlist():
 
 @router.post("/watchlist")
 def watch_add(req: WatchReq):
-    code = provider.normalize_symbol(req.symbol)
-    name = _name_of(code)
-    get_db().execute("INSERT OR REPLACE INTO watchlist (symbol, name, note, added_at) VALUES (?,?,?,?)", [code, name, req.note, now_cn()])
-    return {"ok": True, "symbol": code, "name": name}
+    """加自选。已经在自选里的保留加入时间；没写新备注就保留原来的备注。"""
+    try:
+        code, name = known_stock(req.symbol)
+    except (provider.DataUnavailable, ValueError) as e:
+        _err(e)
+    with get_db().transaction() as tx:
+        had = bool(tx.query_dicts("SELECT 1 AS x FROM watchlist WHERE symbol=?", [code]))
+        if not had:
+            tx.execute("INSERT INTO watchlist (symbol, name, note, added_at) VALUES (?,?,?,?)", [code, name, req.note, now_cn()])
+        elif req.note:
+            tx.execute("UPDATE watchlist SET name=?, note=? WHERE symbol=?", [name, req.note, code])
+        else:
+            tx.execute("UPDATE watchlist SET name=? WHERE symbol=?", [name, code])
+    return {"ok": True, "symbol": code, "name": name, "existed": had}
 
 
 class WatchBatchReq(BaseModel):
@@ -669,7 +809,11 @@ def watch_add_batch(req: WatchBatchReq):
 
 @router.delete("/watchlist/{symbol}")
 def watch_del(symbol: str):
-    get_db().execute("DELETE FROM watchlist WHERE symbol=?", [provider.normalize_symbol(symbol)])
+    try:
+        code = provider.normalize_symbol(symbol)              # 只核对格式：以前误存的代码也要能删掉
+    except ValueError as e:
+        _err(e)
+    get_db().execute("DELETE FROM watchlist WHERE symbol=?", [code])
     return {"ok": True}
 
 
@@ -696,6 +840,17 @@ class PositionReq(BaseModel):
     note: str = ""
 
 
+def value_position(r: dict, q: dict) -> dict:
+    """按最新报价算一笔持仓的市值和盈亏（没扣卖出手续费）。没有报价就全部留空，不拿成本价冒充现价。"""
+    px, n, paid = q.get("price"), r["shares"], r["cost"] * r["shares"]
+    if not px:
+        return dict.fromkeys(("price", "pct_chg", "market_value", "pnl", "pnl_pct", "today_pnl"))
+    mv = round(px * n, 2)
+    bought_today = bool(r["buy_date"] and q.get("date")) and str(r["buy_date"]) == q["date"]            # 当天买的，当天盈亏从买入价算起
+    return {"price": px, "pct_chg": q.get("pct_chg"), "market_value": mv, "pnl": round(mv - paid, 2), "pnl_pct": px / r["cost"] - 1 if r["cost"] else None,
+            "today_pnl": round(mv - paid if bought_today else (q.get("change") or 0) * n, 2)}
+
+
 @router.get("/positions")
 def positions():
     rows = get_db().query_dicts("SELECT * FROM positions ORDER BY id")
@@ -706,23 +861,21 @@ def positions():
         except provider.DataUnavailable:
             q = {}
         for r in rows:
-            qq = q.get(r["symbol"]) or {}
-            r["price"] = qq.get("price")
-            r["pct_chg"] = qq.get("pct_chg")
-            px = r["price"] or r["cost"]
-            r["market_value"] = px * r["shares"]
-            r["pnl"] = (px - r["cost"]) * r["shares"]
-            r["pnl_pct"] = px / r["cost"] - 1 if r["cost"] else None
-            r["today_pnl"] = (qq.get("change") or 0) * r["shares"]
+            r.update(value_position(r, q.get(r["symbol"]) or {}))
     return wrap(rows, meta)
 
 
 @router.post("/positions")
 def position_add(req: PositionReq):
-    code = provider.normalize_symbol(req.symbol)
+    try:
+        if req.buy_date and req.buy_date > now_cn().date():
+            raise ValueError("买入日期不能晚于今天")
+        code, name = known_stock(req.symbol)
+    except (provider.DataUnavailable, ValueError) as e:
+        _err(e)
     get_db().execute("INSERT INTO positions (symbol, name, shares, cost, buy_date, note) VALUES (?,?,?,?,?,?)",
-                     [code, _name_of(code), req.shares, req.cost, req.buy_date, req.note])
-    return {"ok": True}
+                     [code, name, req.shares, req.cost, req.buy_date, req.note])
+    return {"ok": True, "symbol": code, "name": name}
 
 
 @router.delete("/positions/{pid}")
@@ -837,9 +990,12 @@ def alerts():
 def alert_add(req: AlertReq):
     if req.kind not in monitor.RULE_KINDS:
         _err(ValueError("未知规则类型"), 400)
-    code = provider.normalize_symbol(req.symbol)
+    try:
+        code, name = known_stock(req.symbol)
+    except (provider.DataUnavailable, ValueError) as e:
+        _err(e)
     get_db().execute("INSERT INTO alert_rule (symbol, name, kind, op, value, cooldown_minutes, note) VALUES (?,?,?,?,?,?,?)",
-                     [code, _name_of(code), req.kind, req.op, req.value, req.cooldown_minutes, req.note])
+                     [code, name, req.kind, req.op, req.value, req.cooldown_minutes, req.note])
     return {"ok": True}
 
 

@@ -12,14 +12,17 @@ from fastapi.responses import FileResponse, JSONResponse
 from starlette.requests import Request
 from fastapi.staticfiles import StaticFiles
 
+from .api import finder, home
 from .api.routes import router
 from .config import FRONTEND_DIST
+from .data.provider import BadSymbol
 from .db import get_db
 from .services import monitor
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 # 逐请求的访问日志会让 launchd 的 server.log 无限增长；只保留警告及以上（错误仍会记录）
 logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
+logging.getLogger("httpx").setLevel(logging.WARNING)       # 批量报价的网址很长，每次刷新行情会多写几十 KB
 LOG_MAX_BYTES = 20 * 1024 * 1024
 
 
@@ -46,7 +49,7 @@ async def lifespan(app: FastAPI):
     yield
 
 
-app = FastAPI(title="A-Share Quant AI", version="1.0.0", lifespan=lifespan,
+app = FastAPI(title="A-Share Quant AI", version="1.1.0", lifespan=lifespan,
               description="中国 A 股智能量化分析平台（学习研究用途，不构成投资建议）")
 ALLOWED_HOSTS = {"127.0.0.1", "localhost", "testserver"}
 ALLOWED_ORIGINS = {"http://localhost:5173", "http://127.0.0.1:5173"}
@@ -70,7 +73,18 @@ async def local_only_guard(request: Request, call_next):
 
 app.add_middleware(GZipMiddleware, minimum_size=2000)
 app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"], allow_methods=["*"], allow_headers=["*"])
+
+
+@app.exception_handler(BadSymbol)
+def bad_symbol(request: Request, exc: BadSymbol):
+    """输错股票代码是使用者的输入问题：统一返回 400 和说明，不当成服务器故障。"""
+    return JSONResponse({"detail": str(exc)}, status_code=400)
+
+
+# 所有接口都要挂在下面的网页兜底路由（/{path:path}）之前
 app.include_router(router)
+app.include_router(home.router)
+app.include_router(finder.router)
 
 if FRONTEND_DIST.exists():
     app.mount("/assets", StaticFiles(directory=FRONTEND_DIST / "assets"), name="assets")

@@ -11,11 +11,15 @@ from __future__ import annotations
 import numpy as np
 import polars as pl
 
+from .rules import board_of, lot_size
+
 FACTOR_DEFS = {
     # id: (中文名, 分组, 默认方向 +1 越大越好 / −1 越小越好, 说明)
     "pe_ttm": ("市盈率", "估值", -1, "价格 / 每股收益；越低越便宜（剔除负值）。口径随数据源：东方财富为“动态市盈率”（最新报告期年化），腾讯/新浪为 TTM"),
     "pb": ("市净率", "估值", -1, "价格 / 每股净资产；越低越便宜"),
     "ep": ("盈利收益率 E/P", "估值", 1, "1/PE，可处理亏损股，越高越便宜"),
+    "dividend_yield": ("股息率(%)", "分红", 1, "近 12 个月每股派息 ÷ 现价（腾讯行情口径，2026-12-25 用 8 只股票的分红明细核对一致）。特别分红、股价大跌都会让它虚高"),
+    "payout_ratio": ("分红占利润(%)", "分红", -1, "股息率 × 市盈率，约等于近 12 个月分红 ÷ 净利润；超过 100% 说明分的比赚的多，很难一直这样分"),
     "total_mv": ("总市值", "规模", -1, "A 股长期存在小市值效应，但近年波动大"),
     "chg_20d": ("20 日涨幅", "趋势", 1, "短期动量"),
     "chg_60d": ("60 日涨幅", "趋势", 1, "中期动量"),
@@ -25,6 +29,7 @@ FACTOR_DEFS = {
     "amount": ("成交额", "成交量", 1, "流动性"),
     "main_net_inflow": ("主力净流入", "资金", 1, "大单净买入额（数据源口径，仅供参考）"),
     "pct_chg": ("今日涨跌幅", "趋势", 1, ""),
+    "range_52w": ("一年高低差(%)", "波动", -1, "近 52 周最高价 ÷ 最低价 − 1；越小说明股价越平稳"),
     # 基本面（最近一个已基本披露完毕的报告期；仅用于当前选股，不参与历史回测）
     "roe": ("ROE(%)", "基本面", 1, "净资产收益率（报告期累计，未年化；同一报告期内可横向比较）"),
     "roa": ("ROA(%)", "基本面", 1, "净利润 ÷ 平均总资产（年初与期末平均；报告期累计，未年化）"),
@@ -53,20 +58,71 @@ PRESETS = {
                        "weights": {"roe": 1.0, "profit_yoy": 0.5, "revenue_yoy": 0.5, "ep": 0.5}},
     "active": {"name": "放量活跃", "filters": [{"field": "volume_ratio", "op": ">=", "value": 1.5}, {"field": "pct_chg", "op": "between", "value": [1, 7]}],
                "weights": {"volume_ratio": 1.0, "main_net_inflow": 1.0}},
+    "dividend": {"name": "稳定分红", "filters": [{"field": "dividend_yield", "op": "between", "value": [3, 12]}, {"field": "payout_ratio", "op": "between", "value": [10, 100]},
+                                                {"field": "total_mv", "op": ">=", "value": 1e10}],
+                 "weights": {"dividend_yield": 1.0, "range_52w": 0.5, "payout_ratio": 0.5}},
+    "steady": {"name": "大公司、波动小", "filters": [{"field": "total_mv", "op": ">=", "value": 5e10}, {"field": "pe_ttm", "op": "between", "value": [0, 40]}],
+               "weights": {"range_52w": 1.0, "turnover_rate": 0.3, "ep": 0.3}},
 }
 
 
-def prepare(spot: pl.DataFrame, exclude_st: bool = True, exclude_bj: bool = False, main_board_only: bool = False) -> pl.DataFrame:
-    """main_board_only：只保留沪深主板。创业板、科创板、北交所都要求 24 个月交易经验和资产门槛，新开户投资者无法买入。"""
+def prepare(spot: pl.DataFrame, exclude_st: bool = True, exclude_bj: bool = False, main_board_only: bool = False,
+            boards: list[str] | None = None, max_lot_cost: float | None = None) -> pl.DataFrame:
+    """剔除不能买的股票，并补上由行情直接算出的列（买一手的钱、盈利收益率、分红占利润、一年高低差）。
+
+    boards：只保留这些板块；main_board_only 等同于 boards=["主板"]。创业板、科创板、北交所都要求 24 个月交易经验和资产门槛，
+    新开户投资者无法买入。max_lot_cost：买一手最多花多少钱。"""
     df = spot.filter(pl.col("price").is_not_null() & (pl.col("price") > 0) & (pl.col("volume").fill_null(0) > 0))
     if exclude_st:
         df = df.filter(~pl.col("name").str.contains("ST") & ~pl.col("name").str.contains("退"))
     if exclude_bj:
         df = df.filter(~pl.col("symbol").str.starts_with("8") & ~pl.col("symbol").str.starts_with("4") & ~pl.col("symbol").str.starts_with("920"))
-    if main_board_only:
-        from .rules import board_of
-        df = df.filter(pl.col("symbol").map_elements(board_of, return_dtype=pl.String) == "主板")
-    return df.with_columns(pl.when(pl.col("pe_ttm").is_not_null() & (pl.col("pe_ttm") != 0)).then(1 / pl.col("pe_ttm")).otherwise(None).alias("ep"))
+    keep = ["主板"] if main_board_only else boards
+    if keep:
+        df = df.filter(pl.col("symbol").map_elements(board_of, return_dtype=pl.String).is_in(keep))
+    df = df.with_columns((pl.col("price") * pl.col("symbol").map_elements(lot_size, return_dtype=pl.Int64)).round(2).alias("lot_cost"))
+    if max_lot_cost is not None:
+        df = df.filter(pl.col("lot_cost") <= max_lot_cost)
+    df = df.with_columns([pl.col(c).cast(pl.Float64) for c, t in df.schema.items() if t == pl.Null])      # 整列为空时没有类型，后面没法计算
+    C, have = pl.col, set(df.columns)
+    extra = [pl.when(C("pe_ttm").is_not_null() & (C("pe_ttm") != 0)).then(1 / C("pe_ttm")).otherwise(None).alias("ep")]
+    if "dividend_yield" in have:                                      # 亏损公司（市盈率为负）没有利润可分，占比没有意义
+        extra.append(pl.when(C("pe_ttm") > 0).then(C("dividend_yield") * C("pe_ttm")).otherwise(None).alias("payout_ratio"))
+    if {"high_52w", "low_52w"} <= have:
+        extra.append(pl.when((C("low_52w") > 0) & (C("high_52w") > 0)).then((C("high_52w") / C("low_52w") - 1) * 100).otherwise(None).alias("range_52w"))
+    return df.with_columns(extra)
+
+
+EXTRA_FIELDS = ("price", "change", "volume", "float_mv", "amplitude", "chg_ytd", "high_52w", "low_52w", "lot_cost")     # 能筛选、但不参与打分的列
+
+
+def check_filters(filters: list[dict]) -> None:
+    """筛选条件写错时直接报错。以前会悄悄忽略，结果看起来像是筛过了。"""
+    for f in filters or []:
+        field, op, v = f.get("field"), f.get("op"), f.get("value")
+        if field not in FACTOR_DEFS and field not in EXTRA_FIELDS:
+            raise ValueError(f"不认识的筛选项：{field}")
+        if op not in OPS:
+            raise ValueError(f"不认识的比较方式：{op}")
+        nums = list(v) if op == "between" and isinstance(v, (list, tuple)) else [v]
+        if len(nums) != (2 if op == "between" else 1) or not all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in nums):
+            raise ValueError(f"“{FACTOR_DEFS.get(field, (field,))[0]}”的筛选数值不对")
+
+
+def _all_null(df: pl.DataFrame, col: str) -> bool:
+    return len(df) > 0 and (col not in df.columns or df[col].null_count() == len(df))
+
+
+def labels(cols: list[str]) -> str:
+    return "、".join(f"“{FACTOR_DEFS.get(c, (c,))[0].replace('(%)', '')}”" for c in cols)
+
+
+def missing_note(df: pl.DataFrame, weights: dict[str, float], filters: list[dict] | None = None) -> tuple[list[str], str | None]:
+    """当前行情里整列都没有数据的因子，以及一句说明。"""
+    c = list(dict.fromkeys(f["field"] for f in filters or [] if _all_null(df, f["field"])))
+    w = [f for f, x in weights.items() if x and f not in c and _all_null(df, f)]
+    notes = ([f"{labels(c)}现在没有数据，按它筛选选不出股票"] if c else []) + ([f"{labels(w)}现在没有数据，这次打分没有算它"] if w else [])
+    return c + w, "；".join(notes) + "。" if notes else None
 
 
 def apply_filters(df: pl.DataFrame, filters: list[dict]) -> pl.DataFrame:
@@ -85,20 +141,21 @@ def zscore_winsor(s: pl.Expr, lo: float = 0.01, hi: float = 0.99) -> pl.Expr:
 
 
 def score(df: pl.DataFrame, weights: dict[str, float], directions: dict[str, int] | None = None) -> pl.DataFrame:
+    """按权重合成总分。个别股票缺某个因子时按偏差处理；某个因子整列都没有数据时不参与打分
+    （否则等于给所有股票扣同样的分，还让人误以为它起了作用）。"""
     directions = directions or {}
+    weights = {f: w for f, w in weights.items() if w and f in df.columns and not _all_null(df, f)} if len(df) else {}
     parts = []
     for f, w in weights.items():
-        if f not in df.columns or w == 0:
-            continue
         d = directions.get(f, FACTOR_DEFS.get(f, ("", "", 1, ""))[2])
         col = pl.col(f)
         if f in ("pe_ttm", "pb"):
             col = pl.when(col > 0).then(col).otherwise(None)  # 负 PE/PB 无意义
-        parts.append((zscore_winsor(col) * d * w).fill_null(-1.0 * abs(w)).alias(f"z_{f}"))  # 缺失按偏差处理
+        parts.append((zscore_winsor(col) * d * w).fill_nan(0.0).fill_null(-1.0 * abs(w)).alias(f"z_{f}"))  # 全都一样（标准差 0）记 0 分；缺失按偏差处理
     if not parts:
         return df.with_columns(pl.lit(0.0).alias("score"))
     df = df.with_columns(parts)
-    total_w = sum(abs(w) for f, w in weights.items() if f in df.columns) or 1
+    total_w = sum(abs(w) for w in weights.values()) or 1
     return df.with_columns((pl.sum_horizontal([pl.col(f"z_{f}") for f in weights if f"z_{f}" in df.columns]) / total_w).alias("score")).sort("score", descending=True)
 
 
