@@ -1,4 +1,4 @@
-# A-Share Quant AI 后端依赖（全部免费开源）
+# A-Share Quant AI 后端依赖（全部免费开源）。需要 Python 3.11.5 或更高版本（akshare 的要求）
 akshare>=1.20.70
 duckdb>=1.1
 polars>=1.0
@@ -11,7 +11,9 @@ uvicorn[standard]>=0.29
 pydantic>=2.6
 scikit-learn>=1.4
 lightgbm>=4.0        # 可选：未安装时预测页自动隐藏该模型
-xgboost>=2.0         # 可选：同上
+xgboost>=2.0; sys_platform == "darwin"          # 可选：同上
+xgboost-cpu>=2.1.1; sys_platform != "darwin"    # 官方的纯 CPU 版，用法相同；Linux 上能少下载约 270 MB 显卡组件
 apscheduler>=3.10
 httpx>=0.27
+tzdata>=2024.1       # Windows 没有自带时区数据
 pytest>=8

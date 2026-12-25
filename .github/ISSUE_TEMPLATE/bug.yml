@@ -1,0 +1,32 @@
+name: 出错了
+description: 打不开、装不上、报错、按钮没反应
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: 发之前请检查截图和文字，不要带上姓名、账号、持仓和通知密钥。
+  - type: textarea
+    id: what
+    attributes:
+      label: 发生了什么
+      description: 你做了哪几步，看到了什么，本来以为会怎样。可以直接贴截图。
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: 电脑系统
+      options: [Windows, macOS, Linux]
+    validations:
+      required: true
+  - type: input
+    id: python
+    attributes:
+      label: Python 版本
+      description: 在终端运行 python3 --version（Windows 是 py --version）。没装过就写“没装”。
+  - type: textarea
+    id: log
+    attributes:
+      label: 启动窗口里的错误信息
+      description: 从启动窗口里复制最后 20 行左右。
+      render: text

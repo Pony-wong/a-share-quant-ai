@@ -1,0 +1,18 @@
+name: 想法
+description: 希望增加或改进什么
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 你在做什么的时候觉得不方便
+      description: 先说遇到的情况，再说想要的功能。
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: 你觉得怎样会更好
+  - type: markdown
+    attributes:
+      value: 本项目不接受：付费数据源、荐股或预测“哪只涨”、连接真实账户自动下单、编造的数据。

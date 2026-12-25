@@ -1,0 +1,137 @@
+# 每次提交都在三种系统上真实安装、测试并启动一遍。
+# 不使用任何密钥，权限只读；测试和启动时把外网请求指向一个关闭的端口，因此不会去抓行情。
+name: 测试
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONUTF8: "1"
+
+jobs:
+  backend:
+    name: ${{ matrix.os }} · Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu, macos, windows]
+        python: ["3.11", "3.13"]
+    defaults:
+      run:
+        shell: bash
+        working-directory: 中文 目录
+    steps:
+      # 很多人的用户名或文件夹带中文和空格，就在这样的路径里测
+      - uses: actions/checkout@v7
+        with:
+          path: 中文 目录
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        id: python
+        with:
+          python-version: ${{ matrix.python }}
+
+      # 三种系统都用给用户的那套安装文件；Linux 用 sh，保证不依赖 zsh
+      - name: 安装（Linux）
+        if: matrix.os == 'ubuntu'
+        run: sh scripts/setup.sh
+        env:
+          PYTHON: ${{ steps.python.outputs.python-path }}
+
+      - name: 安装（macOS）
+        if: matrix.os == 'macos'
+        run: zsh scripts/setup.sh
+        env:
+          PYTHON: ${{ steps.python.outputs.python-path }}
+
+      - name: 安装（Windows，运行双击用的启动文件）
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: |
+          & ".\启动 A-Share Quant AI.bat" setup
+          exit $LASTEXITCODE
+        env:
+          PYTHON: ${{ steps.python.outputs.python-path }}
+
+      - name: 离线测试
+        run: |
+          python="$PWD/.env/bin/python"
+          [ -x "$python" ] || python="$PWD/.env/Scripts/python.exe"
+          cd backend && "$python" -m pytest -q tests -p no:cacheprovider
+        env:
+          HTTP_PROXY: http://127.0.0.1:9
+          HTTPS_PROXY: http://127.0.0.1:9
+
+      - name: 真实启动，请求接口和首页，再停止
+        run: |
+          python=.env/bin/python
+          [ -x "$python" ] || python=.env/Scripts/python.exe
+          "$python" scripts/smoke_test.py
+
+      # 新手最常遇到的两种情况：没解压就双击、没装 Python。提示必须是看得懂的中文
+      - name: Windows 出错提示
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: |
+          $name = "启动 A-Share Quant AI.bat"
+          $alone = Join-Path $env:RUNNER_TEMP "只有 启动文件"
+          $noPython = Join-Path $env:RUNNER_TEMP "没有 Python"
+          New-Item -ItemType Directory -Force $alone, "$noPython\scripts" | Out-Null
+          Copy-Item ".\$name" $alone
+          Copy-Item ".\$name" $noPython
+          Copy-Item scripts\launcher.py "$noPython\scripts"
+          [Console]::OutputEncoding = [Text.Encoding]::UTF8
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot\System32\WindowsPowerShell\v1.0"
+          foreach ($case in @(@($alone, "完整解压"), @($noPython, "没有找到 Python"))) {
+            $text = & (Join-Path $case[0] $name) | Out-String
+            Write-Host $text
+            if ($LASTEXITCODE -ne 1 -or -not $text.Contains($case[1])) { throw "提示不对，应包含：$($case[1])" }
+          }
+          exit 0
+
+  frontend:
+    name: 前端构建 · Node 20
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 20
+          package-manager-cache: false
+
+      # package-lock.json 里记的是国内镜像地址，这里换回官方源
+      - name: 安装依赖
+        run: npm ci --no-audit --no-fund --registry=https://registry.npmjs.org/ --replace-registry-host=always
+
+      - name: 构建
+        run: |
+          npx vite build --outDir "$RUNNER_TEMP/dist"
+          test -s "$RUNNER_TEMP/dist/index.html"
+          ls "$RUNNER_TEMP"/dist/assets/*.js
+
+      # 仓库里直接带着构建好的网页（用户不用装 Node），改了源码要记得重新构建；这里只提醒，不算失败
+      - name: 提醒：frontend/dist 是否最新
+        run: |
+          if ! diff -rq "$RUNNER_TEMP/dist" dist; then
+            echo "::warning::frontend/dist 和源码构建出来的不一样，请重新构建后一起提交"
+          fi

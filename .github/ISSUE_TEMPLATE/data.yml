@@ -1,0 +1,32 @@
+name: 数据不对
+description: 价格、涨跌幅、财报等和别处对不上
+labels: [bug]
+body:
+  - type: input
+    id: symbol
+    attributes:
+      label: 哪只股票
+      placeholder: 例如 600519
+    validations:
+      required: true
+  - type: input
+    id: when
+    attributes:
+      label: 哪天、几点看到的
+      placeholder: 例如 2026-12-25 14:30
+    validations:
+      required: true
+  - type: textarea
+    id: diff
+    attributes:
+      label: 这里显示多少，别处显示多少
+      description: 请写清楚“别处”是哪里（交易所、券商软件或某个网站），最好附截图。
+    validations:
+      required: true
+  - type: checkboxes
+    id: checked
+    attributes:
+      label: 先排除两种常见情况
+      options:
+        - label: 页面标注的数据时间和我对比的是同一时刻（免费行情可能有延迟）
+        - label: 不是复权方式不同造成的（前复权的历史价格会随分红变化）

@@ -1,0 +1,4 @@
+# Windows 启动文件必须是 CRLF 换行，Shell 脚本必须是 LF（否则在 WSL 或 Git Bash 里运行不了）
+*.bat      -text
+*.sh       text eol=lf
+*.command  text eol=lf
