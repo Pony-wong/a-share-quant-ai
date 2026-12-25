@@ -28,6 +28,8 @@ jobs:
       matrix:
         os: [ubuntu, macos, windows]
         python: ["3.11", "3.13"]
+        exclude:                          # GitHub 的 macOS 机器少，常常只分得到一台：3.11 放在同一台上接着测，见下面
+          - { os: macos, python: "3.11" }
     defaults:
       run:
         shell: bash
@@ -86,6 +88,23 @@ jobs:
           python=.env/bin/python
           [ -x "$python" ] || python=.env/Scripts/python.exe
           "$python" scripts/smoke_test.py
+
+      - uses: actions/setup-python@v7
+        if: matrix.os == 'macos'
+        id: python311
+        with:
+          python-version: "3.11"
+
+      - name: macOS 换成 Python 3.11，从安装开始再测一遍
+        if: matrix.os == 'macos'
+        run: |
+          rm -rf .env
+          zsh scripts/setup.sh
+          .env/bin/python -c 'import sys; assert sys.version_info[:2] == (3, 11), sys.version'
+          (cd backend && HTTP_PROXY=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9 ../.env/bin/python -m pytest -q tests -p no:cacheprovider --tb=short)
+          .env/bin/python scripts/smoke_test.py
+        env:
+          PYTHON: ${{ steps.python311.outputs.python-path }}
 
       # 新手最常遇到的两种情况：没解压就双击、没装 Python。提示必须是看得懂的中文
       - name: Windows 出错提示
