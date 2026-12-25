@@ -754,7 +754,7 @@ def test_explain_hot_facts():
 
 def test_explain_hot_limit_up_and_penny_stock():
     from app.quant import plain
-    e = plain.explain_hot({"name": "甲", "price": 0.88, "pct_chg": 10.0}, at_limit=True)
+    e = plain.explain_hot({"name": "甲", "price": 0.88, "pct_chg": 10.0}, tag="涨停")
     assert "涨停" in e["why"] and "买不进去" in e["care"] and "强制退市" in e["care"]
 
 
@@ -794,3 +794,33 @@ def test_models_hidden_when_libomp_missing(monkeypatch):
         return real(name, *a, **k)
     monkeypatch.setattr(builtins, "__import__", fake)
     assert set(ml.available_models()) == {"logistic", "random_forest", "gbdt"}
+
+
+def test_expired_calendar_does_not_block_page(monkeypatch):
+    """交易日历过期但还够用时，先用旧的、后台更新；下载慢也不能让页面等。"""
+    import threading
+    import time as clock
+    from datetime import timedelta
+    from app.data import cache, provider
+    today = cache.now_cn().date()
+    days = [today + timedelta(days=i) for i in range(-30, 200) if (today + timedelta(days=i)).weekday() < 5]
+    old = pl.DataFrame({"trade_date": days})
+    release, done = threading.Event(), threading.Event()
+    monkeypatch.setattr(provider, "_cal", None)
+    monkeypatch.setattr(provider.cache, "get_frame_any_age", lambda key: (old, "新浪财经", cache.now_cn() - timedelta(days=30)))
+
+    def slow():
+        release.wait(5)
+        done.set()
+        return old
+    monkeypatch.setattr(provider, "_fetch_calendar", slow)
+    t = clock.monotonic()
+    cal, meta = provider.get_calendar()
+    assert clock.monotonic() - t < 1 and meta.cache == "stale" and days[-1] in cal.days
+    release.set()
+    assert done.wait(5)
+    for _ in range(50):
+        if provider._cal_meta.cache == "miss":
+            break
+        clock.sleep(0.02)
+    assert provider._cal_meta.cache == "miss"

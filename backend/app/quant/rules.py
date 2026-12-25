@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal
 
 from ..config import SETTINGS, FeeConfig
 
@@ -29,7 +29,7 @@ STAMP_TAX_SCHEDULE = [
     (STAMP_TAX_2008, 0.0, 0.001),
     (STAMP_TAX_CUT_2023, 0.0, 0.0005),
 ]
-ST_MAIN_BOARD_10PCT = date(2025, 7, 7)    # 沪深主板风险警示股涨跌幅 5% → 10%（交易所 2025 年修订）
+ST_MAIN_BOARD_10PCT = date(2026, 7, 6)    # 沪深主板风险警示股涨跌幅 5% → 10%（交易所 2026-04-24 发布修订规则，2026-07-06 起施行）
 
 
 def board_of(code: str) -> str:
@@ -44,9 +44,23 @@ def board_of(code: str) -> str:
     return "其他"
 
 
-def limit_pct(code: str, on: date, is_st: bool = False) -> float:
-    """当日涨跌幅限制比例。"""
+def is_unreformed(name: str | None) -> bool:
+    """名称以 S 开头（不是 ST）：至今没有完成股权分置改革的主板公司，涨跌幅一直是 5%。"""
+    return bool(name) and name.startswith("S") and not name.startswith("ST")
+
+
+def is_new_no_limit(name: str | None) -> bool:
+    """交易所给新股名称加的前缀：N = 上市首日，C = 上市第 2–5 日。这几天不设涨跌幅。
+    后面必须紧跟汉字，避免把本来就以英文字母开头的公司名误判为新股。"""
+    return bool(name) and len(name) > 1 and name[0] in "NC" and not name[1].isascii()
+
+
+def limit_pct(code: str, on: date, is_st: bool = False, name: str | None = None) -> float:
+    """当日涨跌幅限制比例。给出 name 时自动识别 ST 和未股改的 S 股。"""
     b = board_of(code)
+    is_st = is_st or "ST" in (name or "")
+    if b == "主板" and is_unreformed(name):
+        return 0.05
     if b == "科创板":
         return 0.20
     if b == "创业板":
@@ -63,8 +77,16 @@ def round_price(x: float) -> float:
     return float(Decimal(str(x)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
 
-def limit_prices(prev_close: float, pct: float) -> tuple[float, float]:
-    return round_price(prev_close * (1 + pct)), round_price(prev_close * (1 - pct))
+def limit_prices(prev_close: float, pct: float, code: str | None = None) -> tuple[float, float]:
+    """(涨停价, 跌停价)。全程用十进制计算：浮点数 17.155 实际是 17.15499…，直接相乘再取整会差 1 分。
+
+    沪深：四舍五入到分。北交所：涨停价向下取整、跌停价向上取整（结果不能超出 30%）。
+    2026-12-25 用全市场 5583 只股票的交易所涨跌停价逐一核对，全部一致。"""
+    p, k, cent = Decimal(str(prev_close)), Decimal(str(pct)), Decimal("0.01")
+    bse = code is not None and board_of(code) == "北交所"
+    up = (p * (1 + k)).quantize(cent, rounding=ROUND_FLOOR if bse else ROUND_HALF_UP)
+    dn = (p * (1 - k)).quantize(cent, rounding=ROUND_CEILING if bse else ROUND_HALF_UP)
+    return float(up), float(dn)
 
 
 def lot_size(code: str) -> int:

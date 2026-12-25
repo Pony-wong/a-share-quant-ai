@@ -14,12 +14,14 @@ def now_cn() -> datetime:
     return datetime.now(CN_TZ)
 
 
-def put_frame(key: str, df: pl.DataFrame, source: str) -> None:
+def put_frame(key: str, df: pl.DataFrame, source: str, at: datetime | None = None) -> None:
+    """at：数据的抓取时刻。抓取耗时较长的行情应传【开始】抓取的时刻（数据不早于它），
+    否则 14:59 开始、15:00 结束的快照会被误当成收盘行情。"""
     buf = io.BytesIO()
     df.write_parquet(buf)
     get_db().execute(
         "INSERT OR REPLACE INTO blob_cache VALUES (?, ?, ?, ?)",
-        [key, buf.getvalue(), source, now_cn()],
+        [key, buf.getvalue(), source, at or now_cn()],
     )
 
 

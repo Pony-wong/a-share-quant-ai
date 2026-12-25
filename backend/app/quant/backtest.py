@@ -27,7 +27,7 @@ import polars as pl
 from ..config import SETTINGS
 from . import metrics as M
 from .indicators import add_all
-from .rules import ipo_no_limit, limit_pct, limit_prices, round_lot, round_sell_lot, slipped_price, trade_fees
+from .rules import ipo_no_limit, limit_pct, limit_prices, round_lot, round_price, round_sell_lot, slipped_price, trade_fees
 from .signals import RULES, evaluate_rules
 
 
@@ -238,8 +238,9 @@ def run_engine(panel: Panel, targets: np.ndarray, cfg: BacktestConfig) -> dict:
                 if ipo_free:
                     up, dn = math.inf, -math.inf
                 elif not np.isnan(prev_close) and not np.isnan(panel.adj[t - 1, j]):
-                    ref = prev_close * panel.adj[t - 1, j] / panel.adj[t, j]
-                    up, dn = limit_prices(ref, limit_pct(code, dd, cfg.is_st.get(code, False)))
+                    # 交易所公布的除权参考价本身精确到分，先取整再算涨跌停
+                    ref = round_price(prev_close * panel.adj[t - 1, j] / panel.adj[t, j])
+                    up, dn = limit_prices(ref, limit_pct(code, dd, cfg.is_st.get(code, False)), code)
                 else:
                     up, dn = math.inf, -math.inf  # 新股/复牌首日等无法计算时不限制
                 if diff < 0:  # 卖出

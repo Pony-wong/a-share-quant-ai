@@ -5,9 +5,11 @@
 from __future__ import annotations
 
 import inspect
+from pathlib import Path
 
 from ..quant import backtest, factors, indicators, market, metrics, ml, risk, rules, signals
 
+BACKEND = Path(__file__).resolve().parents[2]
 L = []
 
 
@@ -154,7 +156,7 @@ lesson("sentiment", "市场分析", "市场情绪指数与行业轮动",
        None, ["情绪是描述性统计，“冰点”之后不一定立即反弹", "权重为经验设定，可在教学中自行修改源码实验"],
        [market.sentiment, market.rotation_matrix])
 lesson("a_share_rules", "A股规则", "T+1、涨跌停、停牌与复权",
-       "A 股与美股差异很大：①T+1，当日买入次日才能卖；②涨跌幅限制，主板 ±10%、创业板/科创板 ±20%、北交所 ±30%、主板风险警示股 ±5%（2025-07-07 起调整为 ±10%），新股上市前 5 日不设涨跌幅（注册制板块）；③停牌期间无法交易；④分红送转导致价格跳空，必须复权才能正确计算收益。",
+       "A 股与美股差异很大：①T+1，当日买入次日才能卖；②涨跌幅限制，主板 ±10%、创业板/科创板 ±20%、北交所 ±30%、主板风险警示股 ±5%（2026-07-06 起调整为 ±10%），新股上市前 5 日不设涨跌幅（注册制板块）；③停牌期间无法交易；④分红送转导致价格跳空，必须复权才能正确计算收益。",
        [r"F_t=\frac{P^{hfq}_t}{P^{raw}_t}\ (\text{后复权因子}),\quad P^{qfq}_t=P^{hfq}_t\cdot\frac{P^{raw}_T}{P^{hfq}_T}",
         r"\text{分红再投资: } Q_t = Q_{t-1}\cdot\frac{F_t}{F_{t-1}}"],
        None, ["前复权价格会随着每次分红而改变历史数值，因此平台底层只存储不复权与后复权，前复权实时推导", "印花税 2023-08-28 起由 0.1% 降为 0.05%，回测按日期自动切换"],
@@ -174,7 +176,7 @@ def get_lesson(id: str) -> dict:
     for fn in l["code_refs"]:
         try:
             src = inspect.getsource(fn)
-            file = inspect.getsourcefile(fn).split("backend/")[-1]
+            file = Path(inspect.getsourcefile(fn)).relative_to(BACKEND).as_posix()   # 只给项目内的路径，不露出本机目录
             line = inspect.getsourcelines(fn)[1]
         except (OSError, TypeError):
             continue

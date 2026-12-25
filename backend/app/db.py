@@ -82,6 +82,18 @@ CREATE TABLE IF NOT EXISTS monitor_run (
     started_at TIMESTAMPTZ, finished_at TIMESTAMPTZ, checked INTEGER, triggered INTEGER, message VARCHAR
 );
 
+CREATE TABLE IF NOT EXISTS app_setting (key VARCHAR PRIMARY KEY, value JSON, updated_at TIMESTAMPTZ);
+-- 后台任务的运行结果：任务没跑、跑失败、为什么失败，都能在“数据从哪来”页面看到
+CREATE TABLE IF NOT EXISTS job_run (
+    id BIGINT PRIMARY KEY DEFAULT nextval('seq_id'),
+    name VARCHAR, started_at TIMESTAMPTZ, finished_at TIMESTAMPTZ, ok BOOLEAN, message VARCHAR
+);
+-- 每个交易日收盘时的热搜榜，用来回头看“跟着热搜买”后来怎么样
+CREATE TABLE IF NOT EXISTS hot_daily (
+    date DATE, rank INTEGER, symbol VARCHAR, name VARCHAR, source VARCHAR,
+    PRIMARY KEY (date, rank)
+);
+
 -- 预测记录：只追加，不提供修改/删除接口；每条记录含前一条的哈希（哈希链），任何事后篡改都会被校验发现
 CREATE TABLE IF NOT EXISTS prediction_log (
     id BIGINT PRIMARY KEY, created_at TIMESTAMPTZ, symbol VARCHAR, as_of DATE, horizon INTEGER, model VARCHAR,
