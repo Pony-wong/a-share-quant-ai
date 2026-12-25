@@ -2,6 +2,7 @@
 
 设计：
 - 只追加：平台不提供任何修改/删除预测记录的接口；
+- 不重复：同一只股票、同一天、同一预测期和模型，计分资格也相同的预测只记第一次，重复预测不能反复计分；
 - 哈希链：每条记录保存“前一条记录的哈希”，并对自身关键字段 + 前一条哈希做 SHA-256。
   任何人事后改动一条记录（概率、日期……）都会让它和之后所有记录的哈希校验失败；
 - 公平计分：预测的“入场日”= as_of 之后的第一个交易日开盘。只有在入场日 09:30 之前生成的预测才计入成绩
@@ -13,7 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
-from datetime import datetime, time
+from datetime import date, datetime, time
 
 import numpy as np
 
@@ -42,8 +43,13 @@ def _hash(row: dict, prev_hash: str) -> str:
     return hashlib.sha256((prev_hash + "|" + _canonical(row)).encode("utf-8")).hexdigest()
 
 
+_SAME = "symbol=? AND as_of=? AND horizon=? AND model=? AND eligible=?"
+
+
 def record(symbol: str, result: dict, source: str = "manual") -> dict | None:
-    """把一次 ml.predict 的结果写入预测记录。返回写入的记录（失败或结果含错误时返回 None）。"""
+    """把一次 ml.predict 的结果写入预测记录，返回这条记录（失败或结果含错误时返回 None）。
+
+    已经有同样的记录（股票、日期、预测期、模型、计分资格都相同）时不再写入，返回第一次的那条，duplicate 为 True。"""
     if not result or result.get("error") or "prediction" not in result:
         return None
     cal, _ = provider.get_calendar()
@@ -57,6 +63,10 @@ def record(symbol: str, result: dict, source: str = "manual") -> dict | None:
     with _lock:
         db = get_db()
         with db.transaction() as tx:
+            same = tx.query_dicts(f"SELECT * FROM prediction_log WHERE {_SAME} ORDER BY id LIMIT 1",
+                                  [symbol, as_of, int(result["horizon"]), result.get("model"), eligible])
+            if same:
+                return {**same[0], "duplicate": True}
             last = tx.execute("SELECT id, hash FROM prediction_log ORDER BY id DESC LIMIT 1")
             pid = (last[0][0] + 1) if last else 1
             prev = last[0][1] if last else GENESIS
@@ -67,7 +77,13 @@ def record(symbol: str, result: dict, source: str = "manual") -> dict | None:
             h = _hash(row, prev)
             tx.execute("INSERT INTO prediction_log VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                        [row[k] for k in _FIELDS] + [prev, h])
-    return {**row, "prev_hash": prev, "hash": h}
+    return {**row, "prev_hash": prev, "hash": h, "duplicate": False}
+
+
+def recorded(as_of: date, horizon: int, model: str) -> set[str]:
+    """这一天已经有计分预测的股票。"""
+    return {r[0] for r in get_db().execute("SELECT DISTINCT symbol FROM prediction_log WHERE as_of=? AND horizon=? AND model=? AND eligible",
+                                           [as_of, horizon, model])}
 
 
 def verify_chain() -> dict:
@@ -121,13 +137,19 @@ def evaluate_pending(limit: int = 200) -> dict:
     return {"evaluated": done, "waiting": waiting, "errors": errors}
 
 
+_COUNTED = ("(SELECT * FROM prediction_log WHERE eligible "
+            "QUALIFY row_number() OVER (PARTITION BY symbol, as_of, horizon, model ORDER BY id) = 1)")
+
+
 def stats() -> dict:
-    """真实预测成绩（只统计入场前生成、且已有结果的预测）。"""
-    rows = get_db().query_dicts(
-        "SELECT p.id, p.symbol, p.model, p.horizon, p.prob_up, p.eligible, o.up, o.realized_ret FROM prediction_log p "
-        "JOIN prediction_outcome o ON o.prediction_id = p.id WHERE p.eligible ORDER BY p.id")
-    total = get_db().execute("SELECT count(*), sum(CASE WHEN eligible THEN 1 ELSE 0 END) FROM prediction_log")[0]
-    out = {"logged": int(total[0] or 0), "eligible": int(total[1] or 0), "evaluated": len(rows)}
+    """真实预测成绩：只统计入场前生成、且已有结果的预测。同一预测重复记过几次的，只算第一次。"""
+    db = get_db()
+    rows = db.query_dicts(
+        f"SELECT p.id, p.symbol, p.model, p.horizon, p.prob_up, o.up, o.realized_ret FROM {_COUNTED} p "
+        "JOIN prediction_outcome o ON o.prediction_id = p.id ORDER BY p.id")
+    total, eligible, counted = db.execute(f"SELECT (SELECT count(*) FROM prediction_log), (SELECT count(*) FROM prediction_log WHERE eligible), "
+                                          f"(SELECT count(*) FROM {_COUNTED})")[0]
+    out = {"logged": total, "eligible": counted, "evaluated": len(rows), "duplicates": eligible - counted}
     if not rows:
         out["note"] = "尚无已到期的可计分预测。预测在入场日后第 h 个交易日收盘后才能评估。"
         return out

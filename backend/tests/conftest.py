@@ -15,6 +15,7 @@ import polars as pl
 import pytest
 
 _tmp = tempfile.mkdtemp(prefix="asq-test-")
+os.environ["ASQ_DATA_DIR"] = _tmp          # 备份等文件也写到临时目录，绝不碰真实的 data/
 os.environ["ASQ_DB_PATH"] = str(Path(_tmp) / "test.duckdb")
 os.environ["ASQ_DISABLE_MONITOR"] = "1"
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
