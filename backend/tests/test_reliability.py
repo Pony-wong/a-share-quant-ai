@@ -499,16 +499,24 @@ def test_damaged_backup_changes_nothing(env):
     _fill_db(env)
     good = (backup.BACKUP_DIR / backup.run()["file"]).read_bytes()
     before = _dump(env.db)
-    flipped = bytearray(good)
-    flipped[len(good) // 2] ^= 0xFF
+    def flip(i):
+        b = bytearray(good)
+        b[i] ^= 0xFF
+        return bytes(b)
     other = io.BytesIO()
     with zipfile.ZipFile(other, "w") as z:
         z.writestr("别的文件.txt", "hello")
-    for raw in (bytes(flipped), good[: len(good) // 2], other.getvalue(), b"", "不是压缩包".encode()):
+    for raw in (flip(len(good) // 2), good[: len(good) // 2], other.getvalue(), b"", "不是压缩包".encode()):
         p = env.tmp / "bad.zip"
         p.write_bytes(raw)
         with pytest.raises(ValueError):
             backup.restore(p, env.db)
+    for i in range(0, len(good), max(1, len(good) // 400)):             # 坏在哪个字节，解压库报的错都不一样（Linux 上曾漏掉 zlib.error）
+        p.write_bytes(flip(i))
+        try:
+            backup.read_backup(p)                                       # 改到不影响内容的字节（如文件时间）时，能正常读出也对
+        except ValueError as e:
+            assert "已经损坏" in str(e) or "没有数据" in str(e) or "更新版本" in str(e)
     with pytest.raises(ValueError):
         backup.restore(env.tmp / "没有这个文件.zip", env.db)
     assert _dump(env.db) == before
@@ -759,3 +767,15 @@ def test_schedule_times_are_after_data_is_ready(env):
     assert next_after("close_snapshot", at(2026, 12, 25, 15, 0)) == at(2026, 12, 25, 15, 6)
     assert next_after("hot_daily", at(2026, 12, 25, 15, 0)) >= at(2026, 12, 25, 16, 0)
     assert next_after("backup", at(2026, 12, 26, 0, 0)) == at(2026, 12, 26, 16, 20)
+
+
+def test_backup_from_newer_version_says_so(env):
+    """更新版本做的备份要提示先更新平台，不能说成“文件损坏”。"""
+    _fill_db(env)
+    src, p = backup.BACKUP_DIR / backup.run()["file"], env.tmp / "new.zip"
+    with zipfile.ZipFile(src) as a, zipfile.ZipFile(p, "w") as b:
+        for n in a.namelist():
+            raw = a.read(n)
+            b.writestr(n, json.dumps({**json.loads(raw), "format": backup.FORMAT + 1}) if n == "manifest.json" else raw)
+    with pytest.raises(ValueError, match="请先更新平台"):
+        backup.restore(p, env.db)

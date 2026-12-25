@@ -20,8 +20,10 @@ import os
 import re
 import secrets
 import sys
+import struct
 import time
 import zipfile
+import zlib
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -151,6 +153,10 @@ def is_due(now: datetime | None = None) -> bool:
 # ---------------------------------------------------------------------------
 # 恢复
 # ---------------------------------------------------------------------------
+class _TooNew(ValueError):
+    pass
+
+
 def read_backup(path: str | Path) -> tuple[dict, dict[str, pa.Table]]:
     """读出并逐表校验。有任何问题都在动数据库之前报错。"""
     path = Path(path)
@@ -162,7 +168,7 @@ def read_backup(path: str | Path) -> tuple[dict, dict[str, pa.Table]]:
             if manifest["app"] != "a-share-quant-ai":
                 raise KeyError("app")
             if manifest["format"] > FORMAT:
-                raise ValueError("这份备份是更新版本的平台做的，请先更新平台再恢复")
+                raise _TooNew("这份备份是更新版本的平台做的，请先更新平台再恢复")
             tables = {}
             for t, info in manifest["tables"].items():
                 if t not in TABLES:
@@ -172,7 +178,9 @@ def read_backup(path: str | Path) -> tuple[dict, dict[str, pa.Table]]:
                     raise zipfile.BadZipFile(t)
                 # 只用一个线程读：多线程读完后，程序退出时偶尔会卡住不动（实测 16 次里有 2 次）
                 tables[t] = pq.read_table(io.BytesIO(data), use_threads=False, pre_buffer=False)
-    except (zipfile.BadZipFile, KeyError, TypeError, json.JSONDecodeError, UnicodeDecodeError, pa.ArrowException, OSError) as e:
+    except _TooNew:
+        raise
+    except (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, RuntimeError, struct.error, KeyError, TypeError, AttributeError, ValueError, pa.ArrowException, OSError) as e:      # 坏在不同位置，解压库报的错也不同
         raise ValueError(f"{path.name} 不是这个平台的备份，或者文件已经损坏。现在的数据没有动过") from e
     if not tables:
         raise ValueError(f"{path.name} 里没有数据")
