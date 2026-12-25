@@ -21,14 +21,15 @@ env:
 jobs:
   backend:
     name: ${{ matrix.os }} · Python ${{ matrix.python }}
-    runs-on: ${{ matrix.os }}-latest
+    # GitHub 的苹果芯片机器（macos-latest）经常分不到，用同样免费的 Intel 款。不要用带 -large 的，那是收费的
+    runs-on: ${{ matrix.os == 'macos' && 'macos-26-intel' || format('{0}-latest', matrix.os) }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu, macos, windows]
         python: ["3.11", "3.13"]
-        exclude:                          # GitHub 的 macOS 机器少，常常只分得到一台：3.11 放在同一台上接着测，见下面
+        exclude:                          # macOS 机器少：3.11 放在同一台上接着测，见下面
           - { os: macos, python: "3.11" }
     defaults:
       run:
