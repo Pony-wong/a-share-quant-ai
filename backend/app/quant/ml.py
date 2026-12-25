@@ -56,7 +56,7 @@ def available_models() -> dict[str, str]:
         try:
             _model(k, 0)
             out[k] = v
-        except ImportError:
+        except (ImportError, OSError, ValueError):   # 缺 libomp：LightGBM 抛 OSError，XGBoost 抛 XGBoostError（ValueError 子类）
             pass
     return out
 

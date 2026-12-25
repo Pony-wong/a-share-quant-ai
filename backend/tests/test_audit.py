@@ -775,3 +775,22 @@ def test_js_sources_are_serialized_and_do_not_crash():
     env = {**os.environ, "ASQ_DB_PATH": os.environ["ASQ_DB_PATH"] + ".js"}
     r = subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).resolve().parents[1], env=env, capture_output=True, text=True, timeout=60)
     assert r.returncode == 0, r.stderr[-500:]
+
+
+def test_models_hidden_when_libomp_missing(monkeypatch):
+    """别人的 Mac 没装 libomp 时，应隐藏 LightGBM/XGBoost，而不是让预测页报错。"""
+    import builtins
+    from app.quant import ml
+    real = builtins.__import__
+
+    class FakeXGBoostError(ValueError):
+        pass
+
+    def fake(name, *a, **k):
+        if name.split(".")[0] == "lightgbm":
+            raise OSError("Library not loaded: @rpath/libomp.dylib")
+        if name.split(".")[0] == "xgboost":
+            raise FakeXGBoostError("XGBoost Library could not be loaded")
+        return real(name, *a, **k)
+    monkeypatch.setattr(builtins, "__import__", fake)
+    assert set(ml.available_models()) == {"logistic", "random_forest", "gbdt"}
